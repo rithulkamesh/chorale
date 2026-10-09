@@ -62,9 +62,9 @@ private:
     juce::Label fxLbls[3];
     juce::TextButton stageBtn { "STAGE" }, mixerBtn { "MIXER" }, fxBtn { "FX" };
     juce::TextButton undoBtn, redoBtn, aBtn { "A" }, bBtn { "B" };
-    juce::TextButton midiAdaptBtn { "MIDI ADAPT" };
+    juce::TextButton midiAdaptBtn { "MIDI ADAPT" }, smartBtn { "SMART" };
     juce::TextButton updateBtn;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAdaptAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> midiAdaptAtt, smartAtt;
 
     NoteChips chips;
     StageView stage;

@@ -45,7 +45,10 @@ void PsolaShifter::process (const float* in, float* out, int n)
     const double limit = (double) (outAbs + n - 1) + period;
     while (nextGrain <= limit)
     {
-        ratio += 0.1f * ((voiced ? targetRatio : 1.0f) - ratio);
+        // No smoothing here: the ratio carries the inverse of the lead's own
+        // vibrato, and any lag leaks it back into the voice. Note-to-note
+        // glides are shaped upstream by the engine.
+        ratio = voiced ? targetRatio : 1.0f;
         placeGrain (nextGrain);
         nextGrain += period / ratio;
     }

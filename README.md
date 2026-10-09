@@ -84,9 +84,16 @@ three layouts.
 - **Master chain:** fixed `EQ → COMP → SAT` on the main mix
 - **MIDI adapt:** Scale/Note voices retune to a held MIDI chord; full MIDI mode
   for vocoder-style tracking
+- **Note-aware harmonies:** voices hold their own note through the lead's
+  vibrato, bends and short ornaments instead of mirroring them, and move only
+  when the lead settles on a new note
+- **Smart harmony:** optional chord-tone voicing with voice leading (chord
+  from held MIDI, else inferred from the melody). Not available in Live
 - **Key:** auto (Krumhansl-Schmuckler) or set root + mode
 - **33 stock presets** plus user presets (XML in app-data). A/B, undo/redo
-- **Latency:** Studio (2048 / ~46 ms) or Live (1024 / ~23 ms), reported for PDC
+- **Latency:** Studio (2048 / ~46 ms), Live (1024 / ~23 ms), or Lookahead
+  (~400 ms, for mixing: harmony changes land on the lead's note change
+  instead of after it), reported for PDC
 - **Multi-out:** Lead + Voice 1-8 stereo buses (disabled by default)
 - **Updates:** silent GitHub Releases check on open; optional download to
   `~/Downloads`. No telemetry

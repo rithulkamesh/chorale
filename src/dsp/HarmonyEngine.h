@@ -19,6 +19,15 @@ struct HarmonySettings
     float tone = 20000;   // wet-bus lowpass cutoff Hz
     float width = 1.0f;   // wet-bus stereo width, 0 mono .. 2 extra wide
     bool lowLatency = false; // live mode: halve PSOLA lookahead (~23 ms)
+    // Mixing mode: delay the audio ~350 ms behind the analysis so note
+    // decisions (which have to wait and see if a note stays) land on time
+    // instead of late. Adds that much reported latency; ignored in live mode.
+    bool lookahead = false;
+    // How long a lead note must last before harmonies move to it. 0 follows
+    // everything; higher sings through more ornaments (measured on a real
+    // lead: 150 ms leaves ~2/3 of its pitch changes, 230 ms ~45%). Lookahead
+    // covers the whole range; without it this is all lag.
+    float followMs = 200;
 
     // ECHO / VERB node params (graph pool). Both nodes are additive: dry
     // passes at unity, mix scales the wet tail.
@@ -64,6 +73,13 @@ struct HarmonySettings
     // nearest chord tone; released -> back to their configured intervals.
     bool midiAdapt = false;
 
+    // Smart harmony: Scale voices sing chord tones with voice leading (hold
+    // when they can, step when they must) instead of shadowing the lead in
+    // parallel intervals. Chord = held MIDI notes, else inferred from the
+    // lead and key. Each voice's interval still sets its register. Ignored
+    // in live (lowLatency) mode.
+    bool smart = false;
+
     // GAIN node levels (graph pool).
     float gainLevel[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 
@@ -105,6 +121,7 @@ public:
             for (auto& v : voices)
                 v.shifter.setLatency (want);
         }
+        lookHops = s.lookahead && ! s.lowLatency ? kLookHops : 0;
         updateVoiceGate();
         leadActive = s.correct != 0;
     }
@@ -135,8 +152,11 @@ public:
         out.mainR = outR;
         process (in, out, n);
     }
-    int latencySamples() const { return curLatency; }
+    int latencySamples() const { return curLatency + lookHops * kHop; }
     PitchEstimate lastPitch() const { return lastEst; }
+    int leadNote() const { return stableNote; } // settled sung note (MIDI), -1 before any
+    // Note a Scale voice is singing (MIDI, before glide/detune), -1 otherwise.
+    int voiceNote (int v) const { return voices[v].gliding ? voices[v].note : -1; }
     int detectedRootPc() const { return key.rootPc(); }
     bool detectedMinor() const { return key.isMinor(); }
     // Visualizer telemetry (updated per hop).
@@ -173,6 +193,9 @@ private:
         float gainL = 0, gainR = 0; // smoothed
         float targetGainL = 0, targetGainR = 0;
         double ph1 = 0, ph2 = 0, ph3 = 0; // humanize drift oscillators
+        int note = 0;         // Scale mode: the note being sung
+        float glide = 0;      // ... and its pitch on the way there, MIDI (portamento)
+        bool gliding = false; // false -> next note starts on pitch, no slide-in
     };
 
     HarmonySettings settings;
@@ -208,5 +231,32 @@ private:
     bool heldNotes[128] = {};
     float voiceHzOut[kNumVoices] = {}, voiceGainOut[kNumVoices] = {}, lastRms = 0;
     bool voiceActive[kNumVoices] = {};
+    // Pitch-track smoothing (see runAnalysis).
+    float f0Hist[3] = {};
+    int f0Count = 0, unvoicedHops = 0;
+    // Sung-note segmentation (see runAnalysis).
+    static constexpr int kNoteWin = 26;    // hops, ~150 ms median window
+    static constexpr int kNoteConfirm = 8; // hops, ~45 ms a new note must hold
+    float midiHist[kNoteWin] = {};
+    int midiCount = 0, midiPos = 0, candNote = -1, candHops = 0;
+    // Lookahead: decisions run live, audio and its pitch track run this far
+    // behind. Sized to the slowest decision: median + confirm + longest follow.
+    static constexpr int kLookHops = kNoteWin / 2 + kNoteConfirm + 40;
+    static constexpr int kLookRing = 1 << 14; // audio delay line, > kLookHops * kHop
+    struct Decision
+    {
+        PitchEstimate est;
+        int stable = -1, harm = -1;
+    } look[64];
+    uint32_t lookPos = 0;
+    int lookHops = 0;
+    std::vector<float> lookRing, delayed;
+    uint64_t lookW = 0;
+    int stableNote = -1; // the note the lead is on, as a singer would name it
+    int harmNote = -1, harmPending = -1, harmHops = 0; // the note harmonies answer to
+    float corrSt = 0;    // smoothed natural-correction amount, semitones
+    // Smart harmony state.
+    bool chordPc[12] = {}, haveChord = false;
+    int smartPrev[kNumVoices] = {}; // last target per voice (voice leading)
     bool leadActive = true;
 };

@@ -133,6 +133,13 @@ ChoraleEditor::ChoraleEditor (ChoraleProcessor& p)
     midiAdaptAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (
         proc.apvts, "midiAdapt", midiAdaptBtn);
 
+    smartBtn.setClickingTogglesState (true);
+    smartBtn.setColour (TextButton::buttonOnColourId, ui::kText);
+    smartBtn.setColour (TextButton::textColourOnId, ui::kBg);
+    content.addAndMakeVisible (smartBtn);
+    smartAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (
+        proc.apvts, "smart", smartBtn);
+
     for (auto* b : { &stageBtn, &mixerBtn, &fxBtn })
     {
         b->setClickingTogglesState (true);
@@ -423,6 +430,8 @@ void ChoraleEditor::timerCallback()
         autoKeyLbl.setText (String (pcs[rootPc % 12]) + "  " + scaleName, dontSendNotification);
     }
 
+    smartBtn.setEnabled (latMode.getSelectedItemIndex() != 1); // no smart harmony in Live
+
     if (const double srr = proc.getSampleRate(); srr > 0)
         latencyLbl.setText (String ((int) std::lround (proc.getLatencySamples() / srr * 1000.0))
                                 + " ms lookahead",
@@ -580,6 +589,8 @@ void ChoraleEditor::layoutContent()
     bBtn.setBounds (footer.removeFromLeft (24));
     footer.removeFromLeft (12);
     midiAdaptBtn.setBounds (footer.removeFromLeft (86));
+    footer.removeFromLeft (4);
+    smartBtn.setBounds (footer.removeFromLeft (56));
     versionLbl.setBounds (footer.removeFromRight (52));
     footer.removeFromRight (8);
     latencyLbl.setBounds (footer.removeFromRight (120));

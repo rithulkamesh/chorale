@@ -29,6 +29,40 @@ int snapToHeldPc (int note, const bool heldPc[12])
     }
     return note;
 }
+
+int pcOf (int note) { return ((note % 12) + 12) % 12; }
+
+// Smart-mode voicing: the chord tone near `want` that moves least from where
+// the voice already is, without doubling or crowding the notes already placed
+// (placed[0] is the lead). Weights are in semitones of "worth moving this far
+// to avoid" -- tune by ear.
+int pickChordTone (int want, int prev, const bool chordPc[12], const int* placed, int numPlaced)
+{
+    int best = want;
+    float bestCost = 1e9f;
+    for (int c = want - 6; c <= want + 6; ++c)
+    {
+        if (! chordPc[pcOf (c)])
+            continue;
+        float cost = (float) std::abs (c - want) + (c == prev ? 0.0f : 1.5f); // holding is free
+        for (int k = 0; k < numPlaced; ++k)
+        {
+            const int gap = std::abs (c - placed[k]);
+            if (gap % 12 == 0)
+                cost += 3.0f; // doubling thickens without adding harmony
+            else if (gap % 12 == 1 || gap % 12 == 11)
+                cost += 2.0f; // semitone rub (lead on a passing tone)
+            else if (gap < 5 && std::min (c, placed[k]) < 52)
+                cost += 4.0f; // low-interval limit: close voicing below E3 is mud
+        }
+        if (cost < bestCost)
+        {
+            bestCost = cost;
+            best = c;
+        }
+    }
+    return best;
+}
 } // namespace
 
 void HarmonyEngine::prepare (double sampleRate, int maxBlockSize)
@@ -41,6 +75,7 @@ void HarmonyEngine::prepare (double sampleRate, int maxBlockSize)
         auto& v = voices[vi];
         v.shifter.prepare (sr);
         v.gainL = v.gainR = v.targetGainL = v.targetGainR = 0;
+        v.gliding = false;
         // Deterministic per-voice drift rates/phases so humanize is stable
         // across runs but decorrelated between voices.
         v.ph1 = 0.61 * vi;
@@ -51,6 +86,12 @@ void HarmonyEngine::prepare (double sampleRate, int maxBlockSize)
     const size_t chunk = (size_t) std::max (maxBlockSize, kHop);
     tmp.assign (chunk, 0.0f);
     leadTmp.assign (chunk, 0.0f);
+    delayed.assign (chunk, 0.0f);
+    lookRing.assign (kLookRing, 0.0f);
+    lookW = kLookRing;
+    for (auto& d : look)
+        d = {};
+    lookPos = 0;
     wetL.assign (chunk, 0.0f);
     wetR.assign (chunk, 0.0f);
     for (int n = 0; n < graph::kNumNodes; ++n)
@@ -85,6 +126,15 @@ void HarmonyEngine::prepare (double sampleRate, int maxBlockSize)
     hopRemaining = kHop;
     lastEst = {};
     std::fill (std::begin (heldNotes), std::end (heldNotes), false);
+    f0Count = unvoicedHops = 0;
+    midiCount = midiPos = candHops = 0;
+    candNote = -1;
+    corrSt = 0;
+    stableNote = -1;
+    haveChord = false;
+    harmNote = harmPending = -1;
+    harmHops = 0;
+    std::fill (std::begin (smartPrev), std::end (smartPrev), -1);
     updateVoiceGate();
     leadActive = settings.correct != 0;
 }
@@ -136,7 +186,16 @@ void HarmonyEngine::process (const float* in, const MultiOut& out, int n)
     while (done < n)
     {
         const int todo = std::min (n - done, hopRemaining);
-        const float* src = in + done;
+        // Analysis hears the input live; everything audible runs lookHops behind.
+        const float* live = in + done;
+        const uint64_t lookDelay = (uint64_t) (lookHops * kHop);
+        for (int i = 0; i < todo; ++i)
+        {
+            lookRing[lookW & (kLookRing - 1)] = live[i];
+            delayed[(size_t) i] = lookRing[(lookW - lookDelay) & (kLookRing - 1)];
+            ++lookW;
+        }
+        const float* src = delayed.data();
         float* L = out.mainL + done;
         float* R = out.mainR + done;
 
@@ -145,7 +204,7 @@ void HarmonyEngine::process (const float* in, const MultiOut& out, int n)
             leadShifter.process (src, leadTmp.data(), todo);
         for (int i = 0; i < todo; ++i)
         {
-            anaRing[anaPos++ & kRingMask] = src[i];
+            anaRing[anaPos++ & kRingMask] = live[i];
             dryRing[dryPos & kRingMask] = src[i];
             if (! leadActive)
                 leadTmp[(size_t) i] = dryRing[(dryPos - (uint64_t) curLatency) & kRingMask];
@@ -400,14 +459,38 @@ void HarmonyEngine::runAnalysis()
     for (int i = 0; i < YinTracker::kFrame; ++i)
         frame[i] = anaRing[(anaPos - (uint64_t) YinTracker::kFrame + (uint64_t) i) & kRingMask];
 
-    lastEst = yin.analyze (frame);
-    if (lastEst.voiced)
-        key.addObservation (lastEst.f0, lastEst.confidence);
-
     double hopEnergy = 0.0;
     for (int i = YinTracker::kFrame - kHop; i < YinTracker::kFrame; ++i)
         hopEnergy += frame[i] * frame[i];
     lastRms = (float) std::sqrt (hopEnergy / kHop);
+
+    // Raw YIN on a real voice drops out for a few hops several times a second
+    // and throws the odd octave error; every dropout used to bend the harmony
+    // voices back toward unison. Ride through short dropouts on the last
+    // pitch, and median-of-3 the f0 so a one-hop spike never gets through
+    // (measured: a longer median delays the track enough that harmony voices
+    // stop cancelling the lead's vibrato cleanly).
+    constexpr int kHangHops = 10; // ~60 ms; longer gaps are real consonants/rests
+    const PitchEstimate raw = yin.analyze (frame);
+    if (raw.voiced)
+    {
+        f0Hist[2] = f0Hist[1], f0Hist[1] = f0Hist[0];
+        f0Hist[0] = raw.f0;
+        f0Count = std::min (f0Count + 1, 3);
+        float sorted[3];
+        std::copy_n (f0Hist, f0Count, sorted);
+        std::sort (sorted, sorted + f0Count);
+        lastEst = raw;
+        lastEst.f0 = sorted[f0Count / 2];
+        unvoicedHops = 0;
+    }
+    else if (! (lastEst.voiced && ++unvoicedHops <= kHangHops && lastRms > 0.005f))
+    {
+        lastEst = raw;
+        f0Count = 0;
+    }
+    if (lastEst.voiced)
+        key.addObservation (lastEst.f0, lastEst.confidence);
 
     int rootPc, scaleIdx;
     if (settings.scaleMode == 0)
@@ -421,23 +504,93 @@ void HarmonyEngine::runAnalysis()
         scaleIdx = settings.scaleMode - 1;
     }
 
-    const double detMidi = lastEst.voiced ? 69.0 + 12.0 * std::log2 (lastEst.f0 / 440.0) : 0.0;
-    const int nearest = (int) std::lround (detMidi);
+    const double liveMidi = lastEst.voiced ? 69.0 + 12.0 * std::log2 (lastEst.f0 / 440.0) : 0.0;
+
+    // Which note is the lead on? Rounding the pitch per hop is wrong for a
+    // real singer: vibrato, bends and runs swing a semitone or more inside
+    // one note, so the answer flipped ~10x a second and dragged every harmony
+    // voice (and the correction target) with it. Take the median pitch over
+    // ~150 ms, which most of a vibrato cycle cancels out of, and only move
+    // once that is clearly nearer another note of the scale *and has stayed
+    // there* -- a bend that comes back, or a slide still in motion, is not a
+    // new note, and neither is singing a little sharp.
+    // All of this waiting is lag unless lookahead is on (see below).
+    if (lastEst.voiced)
+    {
+        midiHist[midiPos] = (float) liveMidi;
+        midiPos = (midiPos + 1) % kNoteWin;
+        midiCount = std::min (midiCount + 1, kNoteWin);
+        float sorted[kNoteWin];
+        std::copy_n (midiHist, midiCount, sorted);
+        std::nth_element (sorted, sorted + midiCount / 2, sorted + midiCount);
+        const float med = sorted[midiCount / 2];
+        const int cand = scaleIdx == KeyEngine::kChromatic
+                             ? (int) std::lround (med)
+                             : KeyEngine::harmonyTarget ((int) std::lround (med), rootPc, scaleIdx, 0);
+        candHops = cand == candNote ? candHops + 1 : 1;
+        candNote = cand;
+        if (stableNote < 0 || midiCount <= kNoteConfirm // phrase start: follow at once
+            || (candHops >= kNoteConfirm
+                && std::abs (med - (float) cand) + 0.3f < std::abs (med - (float) stableNote)))
+            stableNote = cand;
+    }
+    else
+        midiCount = midiPos = candHops = 0; // next phrase starts fresh, no stale history
+
+    // Harmonies answer only to notes the lead stays on. Transcribing a real
+    // lead shows ~40% of its notes are under 200 ms -- runs, turns, grace
+    // notes. A backing part that mirrors each one is busy and blurs the
+    // chord; holding through them is what makes it a harmony line.
+    const int followHops = std::clamp ((int) (settings.followMs * 0.001 * sr / kHop), 0, 40);
+    if (lastEst.voiced)
+    {
+        harmHops = stableNote == harmPending ? harmHops + 1 : 0;
+        harmPending = stableNote;
+        // Live, a phrase's first note is followed at once so harmonies start
+        // with the lead; with lookahead there is time to wait for a real one.
+        if (harmNote < 0 || (lookHops == 0 && midiCount <= kNoteConfirm) || harmHops >= followHops)
+            harmNote = stableNote;
+    }
+
+    // Lookahead. Everything above ran on the live input; everything below
+    // drives audio that is lookHops behind it. Each decision is read back at
+    // the delay that cancels its own lag, so it lands on the note it is about.
+    look[lookPos & 63] = { lastEst, stableNote, harmNote };
+    const auto ago = [&] (int hops) -> const Decision& { return look[(lookPos - (uint32_t) std::max (0, hops)) & 63]; };
+    const int noteLag = kNoteWin / 2 + kNoteConfirm;
+    const PitchEstimate est = ago (lookHops).est;
+    const int stableThen = ago (lookHops - noteLag).stable;
+    const int harmThen = ago (lookHops - noteLag - followHops).harm;
+    ++lookPos;
+    const double detMidi = est.voiced ? 69.0 + 12.0 * std::log2 (est.f0 / 440.0) : 0.0;
+    const int nearest = est.voiced ? (stableThen >= 0 ? stableThen : stableNote) : 0;
+    const int harm = est.voiced ? (harmThen >= 0 ? harmThen : harmNote) : 0;
     const double hopDt = kHop / sr;
 
     // Lead pitch correction: snap toward the nearest scale note.
     float corrRatio = 1.0f;
-    if (settings.correct != 0 && lastEst.voiced)
+    if (settings.correct != 0 && est.voiced)
     {
         const int snapped = KeyEngine::harmonyTarget (nearest, rootPc,
                                                       scaleIdx == KeyEngine::kChromatic ? 0 : scaleIdx, 0);
-        const float strength = settings.correct == 2 ? 1.0f : 0.65f;
-        corrRatio = (float) std::exp2 (strength * (snapped - detMidi) / 12.0);
+        if (settings.correct == 2)
+            corrRatio = (float) std::exp2 ((snapped - detMidi) / 12.0); // hard: the effect
+        else
+        {
+            // Natural: slowly remove the average offset from the note and
+            // leave vibrato alone (it is too fast for the smoothing). Pitch
+            // far from the note is a run or a slide -- not an error to fix.
+            const float err = (float) (snapped - detMidi);
+            corrSt += 0.07f * ((std::abs (err) < 0.7f ? err : 0.0f) - corrSt); // ~80 ms
+            corrRatio = std::exp2 (corrSt / 12.0f);
+        }
     }
+    else
+        corrSt = 0;
     leadActive = settings.correct != 0;
     if (leadActive)
     {
-        leadShifter.setPeriod (lastEst.voiced ? (float) (sr / lastEst.f0) : 0.0f, lastEst.voiced);
+        leadShifter.setPeriod (est.voiced ? (float) (sr / est.f0) : 0.0f, est.voiced);
         leadShifter.setRatio (corrRatio);
     }
 
@@ -465,9 +618,72 @@ void HarmonyEngine::runAnalysis()
         }
     const bool adapt = settings.midiAdapt && numHeld > 0;
 
+    // Smart harmony: settle the lead note and the chord under it.
+    // Off in live mode: without the long wait-and-see it re-voices too eagerly.
+    const bool smart = settings.smart && ! settings.lowLatency
+                       && scaleIdx != KeyEngine::kChromatic && est.voiced;
+    int placed[kNumVoices + 1], numPlaced = 0;
+    if (! settings.smart)
+        haveChord = false;
+    if (smart)
+    {
+        placed[numPlaced++] = harm;
+
+        const int ln = KeyEngine::harmonyTarget (harm, rootPc, scaleIdx, 0);
+        if (numHeld > 0)
+        {
+            std::copy_n (heldPc, 12, chordPc);
+            haveChord = true;
+        }
+        else
+        {
+            // Passing notes never get here (see harmNote), so a lead note
+            // outside the chord means the chord has moved.
+            if (! haveChord || ! chordPc[pcOf (ln)])
+            {
+                // ponytail: chord guessed from the lead note alone -- the
+                // likeliest diatonic triad containing it. No lookahead, no
+                // idea what the band is playing. Upgrade path: feed real
+                // chords in (MIDI works today; sidechain chroma next).
+                static const int rank[7] = { 0, 4, 5, 1, 2, 3, 6 }; // I IV V vi ii iii vii
+                int bestRoot = ln, bestRank = 99;
+                for (int down : { 0, 2, 4 }) // lead as root, third, fifth
+                {
+                    const int r = KeyEngine::harmonyTarget (ln, rootPc, scaleIdx, -down);
+                    int deg = 0;
+                    while (deg < 6
+                           && pcOf (KeyEngine::harmonyTarget (rootPc, rootPc, scaleIdx, deg) - r) != 0)
+                        ++deg;
+                    if (rank[deg] < bestRank)
+                    {
+                        bestRank = rank[deg];
+                        bestRoot = r;
+                    }
+                }
+                std::fill_n (chordPc, 12, false);
+                for (int up : { 0, 2, 4 })
+                    chordPc[pcOf (KeyEngine::harmonyTarget (bestRoot, rootPc, scaleIdx, up))] = true;
+                haveChord = true;
+            }
+        }
+    }
+
     bool anySolo = false;
     for (const auto& vs : settings.voices)
         anySolo = anySolo || (vs.solo && vs.mode != HarmonySettings::Voice::Off);
+
+    // Scale voices sing their own note: the target pitch itself, not the lead
+    // transposed. A transposed copy repeats every bend and vibrato cycle of
+    // the lead in every voice, and wobbles as a block; a backing singer holds
+    // the note while the lead ornaments. Note changes get a short portamento.
+    // Movement comes back through Humanize.
+    const auto singNote = [&] (Voice& v, int target)
+    {
+        v.note = target;
+        v.glide = v.gliding ? v.glide + 0.2f * ((float) target - v.glide) : (float) target;
+        v.gliding = true;
+        return (float) std::exp2 ((v.glide - detMidi) / 12.0);
+    };
 
     int midiIdx = 0;
     for (int vi = 0; vi < kNumVoices; ++vi)
@@ -478,21 +694,28 @@ void HarmonyEngine::runAnalysis()
 
         float ratio = 1.0f;
         bool sounding = false;
-        if (vs.mode != VM::Off && lastEst.voiced)
+        if (vs.mode != VM::Off && est.voiced)
         {
             switch (vs.mode)
             {
                 case VM::Scale:
                 {
                     const int steps = vs.degree - 7;
+                    if (smart && steps % 7 != 0) // unisons/octaves stay parallel
+                    {
+                        const int want = KeyEngine::harmonyTarget (harm, rootPc, scaleIdx, steps);
+                        const int target = pickChordTone (want, smartPrev[vi], chordPc, placed, numPlaced);
+                        smartPrev[vi] = placed[numPlaced++] = target;
+                        ratio = singNote (v, target);
+                        sounding = true;
+                        break;
+                    }
                     int target = scaleIdx == KeyEngine::kChromatic
-                                     ? nearest + chromaticSemis (steps)
-                                     : KeyEngine::harmonyTarget (nearest, rootPc, scaleIdx, steps);
+                                     ? harm + chromaticSemis (steps)
+                                     : KeyEngine::harmonyTarget (harm, rootPc, scaleIdx, steps);
                     if (adapt) // held chord overrides the diatonic target
                         target = snapToHeldPc (target, heldPc);
-                    // Offset from the *nearest* note so the singer's detune
-                    // carries into the harmony instead of being auto-tuned away.
-                    ratio = std::exp2 ((float) (target - nearest) / 12.0f);
+                    ratio = singNote (v, target);
                     sounding = true;
                     break;
                 }
@@ -515,6 +738,9 @@ void HarmonyEngine::runAnalysis()
                 default: break;
             }
         }
+
+        if (! (sounding && vs.mode == VM::Scale))
+            v.gliding = false;
 
         // Humanize: slow decorrelated pitch drift + level flutter, like real
         // singers hovering around the note.
@@ -542,14 +768,14 @@ void HarmonyEngine::runAnalysis()
         voiceActive[vi] = vs.mode != VM::Off && ! (vs.mute || (anySolo && ! vs.solo))
                           && ! (vs.mode == VM::Midi && ! sounding);
 
-        v.shifter.setPeriod (lastEst.voiced ? (float) (sr / lastEst.f0) : 0.0f, lastEst.voiced);
+        v.shifter.setPeriod (est.voiced ? (float) (sr / est.f0) : 0.0f, est.voiced);
         v.shifter.setRatio (ratio);
 
         const float p = (std::clamp (vs.pan, -1.0f, 1.0f) + 1.0f) * 0.25f * kPi; // constant power
         v.targetGainL = g * std::cos (p);
         v.targetGainR = g * std::sin (p);
 
-        voiceHzOut[vi] = sounding && g > 0.0f ? lastEst.f0 * ratio : 0.0f;
+        voiceHzOut[vi] = sounding && g > 0.0f ? est.f0 * ratio : 0.0f;
         voiceGainOut[vi] = sounding ? g : 0.0f;
         compGrOut[vi] = vs.compOn ? std::min (nodeCompL[vi].grDb, nodeCompR[vi].grDb) : 0.0f;
     }

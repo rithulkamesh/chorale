@@ -409,6 +409,49 @@ int main()
         std::puts ("ok: MIDI adapt snaps layers to held chord, releases to intervals");
     }
 
+    // 6h1. Smart harmony: over a held D4 in C major the 3rd-up voice sings G4
+    // (a tone of the inferred V chord) where the parallel 3rd would give F4;
+    // a held MIDI chord overrides the guess (D minor -> F4).
+    {
+        const auto tone = synth ({ { 62, 1.2 } });
+        HarmonySettings s;
+        s.dryWet = 1.0f;
+        s.scaleMode = 1;
+        s.voices[0] = { 1, 9, 57, 1.0f, 0.0f, 0.0f };
+        const auto classic = runEngine (tone, s);
+        CHECK_NEAR (trackedF0 (classic.l, 16384, (int) classic.l.size()), midiHz (65), 0.03);
+        s.smart = true;
+        const auto out = runEngine (tone, s);
+        CHECK_NEAR (trackedF0 (out.l, 16384, (int) out.l.size()), midiHz (67), 0.03);
+        const auto held = runEngine (tone, s, { 50, 53, 57 });
+        CHECK_NEAR (trackedF0 (held.l, 16384, (int) held.l.size()), midiHz (65), 0.03);
+        std::puts ("ok: smart harmony voices chord tones, follows held MIDI chord");
+    }
+
+    // 6h1b. Lookahead: the lead steps C4 -> E4 at 1.0 s. A 3rd-up voice has to
+    // wait to learn the E4 is staying, so without lookahead it is still on the
+    // old note (E4) shortly after the step; with lookahead it is already on G4.
+    {
+        const auto lead = synth ({ { 60, 1.0 }, { 64, 1.2 } });
+        HarmonySettings s;
+        s.dryWet = 1.0f;
+        s.scaleMode = 1;
+        s.voices[0] = { 1, 9, 57, 1.0f, 0.0f, 0.0f };
+        const auto after = [&] (const EngineResult& r, int latency)
+        {
+            const int step = (int) (1.0 * kSr) + latency;
+            return trackedF0 (r.l, step + (int) (0.08 * kSr), step + (int) (0.2 * kSr));
+        };
+        CHECK_NEAR (after (runEngine (lead, s), PsolaShifter::kLatency), midiHz (64), 0.03);
+        s.lookahead = true;
+        HarmonyEngine probe;
+        probe.prepare (kSr, 512);
+        probe.setSettings (s);
+        CHECK (probe.latencySamples() > PsolaShifter::kLatency + (int) (0.2 * kSr));
+        CHECK_NEAR (after (runEngine (lead, s), probe.latencySamples()), midiHz (67), 0.03);
+        std::puts ("ok: lookahead lands the harmony change on the lead's note change");
+    }
+
     // 6h2. Saturation limits peaks on a voice lane and brightens the master bus.
     {
         const auto tone = synth ({ { 60, 1.2 } });

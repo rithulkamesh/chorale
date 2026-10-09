@@ -74,6 +74,8 @@ ChoraleProcessor::ChoraleProcessor()
     pMCompT = apvts.getRawParameterValue ("mCompT");
     pMCompR = apvts.getRawParameterValue ("mCompR");
     pMidiAdapt = apvts.getRawParameterValue ("midiAdapt");
+    pSmart = apvts.getRawParameterValue ("smart");
+    pFollow = apvts.getRawParameterValue ("follow");
     for (int g = 0; g < 4; ++g)
         pGainLevel[g] = apvts.getRawParameterValue ("gain" + juce::String (g + 1) + "Level");
 
@@ -352,7 +354,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoraleProcessor::createPara
     layout.add (std::make_unique<AudioParameterFloat> (
         "width", "Width", NormalisableRange<float> (0.0f, 2.0f), 1.0f));
     layout.add (std::make_unique<AudioParameterChoice> (
-        "latMode", "Latency", StringArray { "Studio", "Live" }, 0));
+        "latMode", "Latency", StringArray { "Studio", "Live", "Lookahead" }, 0));
 
     // ECHO / VERB graph-node pool.
     for (int e = 0; e < 2; ++e)
@@ -477,6 +479,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout ChoraleProcessor::createPara
         "mCompR", "Master Comp Ratio", NormalisableRange<float> (1.0f, 8.0f), 2.0f));
     layout.add (std::make_unique<AudioParameterBool> (
         "midiAdapt", "MIDI Adapt", false));
+    layout.add (std::make_unique<AudioParameterBool> (
+        "smart", "Smart Harmony", false));
+    layout.add (std::make_unique<AudioParameterFloat> (
+        "follow", "Harmony Follow (ms)", NormalisableRange<float> (0.0f, 230.0f), 200.0f));
     for (int g = 0; g < 4; ++g)
         layout.add (std::make_unique<AudioParameterFloat> (
             "gain" + String (g + 1) + "Level", "Gain " + String (g + 1),
@@ -531,7 +537,10 @@ void ChoraleProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     s.humanize = *pHumanize;
     s.tone = *pTone;
     s.width = *pWidth;
-    s.lowLatency = *pLatMode > 0.5f;
+    const int latMode = (int) std::lround (pLatMode->load());
+    s.lowLatency = latMode == 1;
+    s.lookahead = latMode == 2;
+    s.followMs = *pFollow;
     for (int e = 0; e < 2; ++e)
     {
         s.echo[e].time = *pEchoTime[e];
@@ -547,6 +556,7 @@ void ChoraleProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     s.mSatDrive = *pMSatDrive;
     s.mSatMix = *pMSatMix;
     s.midiAdapt = *pMidiAdapt > 0.5f;
+    s.smart = *pSmart > 0.5f;
     for (int g = 0; g < 4; ++g)
         s.gainLevel[g] = *pGainLevel[g];
     engine.setGraph (activePlan.load());

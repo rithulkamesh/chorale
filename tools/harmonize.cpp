@@ -1,5 +1,5 @@
 // Offline harmonizer CLI: run the real HarmonyEngine over a WAV file.
-//   harmonize <in.wav> <out.wav> [dryWet 0..1] [key: C..B|auto] [scale name] [wetonly]
+//   harmonize <in.wav> <out.wav> [dryWet 0..1] [key: C..B|auto] [scale name] [wetonly|-] [smart] [look] [follow=<ms>]
 // Reads PCM 16/24/32 or float32, any channel count (downmixed to mono).
 #include "dsp/HarmonyEngine.h"
 
@@ -112,7 +112,7 @@ int main (int argc, char** argv)
     if (argc < 3)
     {
         std::fprintf (stderr,
-                      "usage: %s in.wav out.wav [dryWet=0.5] [key=auto] [scale=auto] [wetonly]\n",
+                      "usage: %s in.wav out.wav [dryWet=0.5] [key=auto] [scale=auto] [wetonly|-] [smart] [look] [follow=<ms>]\n",
                       argv[0]);
         return 2;
     }
@@ -145,6 +145,15 @@ int main (int argc, char** argv)
     s.voices[2] = { 1, 0, 57, 0.35f, 0.0f, 0.0f };
     if (argc > 6 && ! std::strcmp (argv[6], "wetonly"))
         s.dryWet = 1.0f;
+    for (int a = 7; a < argc; ++a) // any order: smart look follow=<ms>
+    {
+        if (! std::strcmp (argv[a], "smart"))
+            s.smart = true;
+        else if (! std::strcmp (argv[a], "look"))
+            s.lookahead = true;
+        else if (! std::strncmp (argv[a], "follow=", 7))
+            s.followMs = std::stof (argv[a] + 7);
+    }
 
     HarmonyEngine eng;
     constexpr int kBlock = 512;

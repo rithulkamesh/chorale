@@ -96,7 +96,7 @@ private:
         *pSatOn[kNumVoices], *pSatDrive[kNumVoices], *pSatMix[kNumVoices];
     std::atomic<float>*pMEqOn, *pMEqF[8], *pMEqG[8],
         *pMCompOn, *pMCompT, *pMCompR,
-        *pMSatOn, *pMSatDrive, *pMSatMix, *pMidiAdapt, *pGainLevel[4],
+        *pMSatOn, *pMSatDrive, *pMSatMix, *pMidiAdapt, *pSmart, *pFollow, *pGainLevel[4],
         *pEchoTime[2], *pEchoFb[2], *pEchoMix[2], *pVerbSize[2], *pVerbMix[2];
 
     juce::ValueTree graphTree();                 // GRAPH child, created on demand
